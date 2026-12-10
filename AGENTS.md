@@ -43,6 +43,10 @@ docs/                     specs and reverse-engineering artifacts
 legacy/                   old scripts kept for reference
 ```
 
+On `ultra-fast` `src/main.lua` is a standalone Dirt-only miner (~1000 lines, no uilib):
+dirt index, claim/complete loop, surface autosell, auto rejoin, autoload slot and a small
+custom ScreenGui (status, log, F1 farm, F2 sell, RightCtrl console).
+
 ## Conventions
 
 - Luau, simple and minimal. No globals, no speculative abstractions.
@@ -50,6 +54,7 @@ legacy/                   old scripts kept for reference
 - Cross-cutting code as local module tables: `Config`, `Ping`, `Log`, `Game`, `Mode`, `Character`, `Movement`, `Blocks`, `Surface`, `Mining`, `Ores`, `Loot`, `Ui`.
 - Lua files `snake_case.lua`, docs `kebab-case.md`, dumps lowercase.
 - UI only through `vendor/uilib`. Load it with `readfile`, fall back to the upstream URL.
+  (`ultra-fast` is the exception: a plain ScreenGui, no uilib.)
 - Paths in scripts are relative to the repo root.
 - Read before write, minimal diff, no unrelated refactors.
 
@@ -78,4 +83,8 @@ legacy/                   old scripts kept for reference
 - Liquid hack: `Mining.clearLiquid` checks all 6 neighbours for `Oil`/`Lava` and `:Destroy()`s the first liquid block locally; the bot then teleports to that liquid cell centre (`Movement.jump` + `Blocks.standPoint(cell)`) and mines the target normally. Nothing else is done. No spill check is sent, since the rule lives only in `StartMining`; `:Destroy()` is client-side only and the server keeps its copy.
 - Movement: mine without moving. Only blocks within `MaxDistance - 4` are targeted; dig straight down otherwise; if the down block fails `Mining.why` (blocked type, foreign `Dug`, Bedrock), jump one column sideways instead of idling. Loot teleports use `Movement.jump` and set `Movement.lastMoveAt`; a `moveCooldown` blocks the next `BlockEvent`. `Movement.settle` is only for tween moves. `LinearVelocity`/`AlignPosition` with `PlatformStand` cause tumbling.
 - Drops: `workspace.TargetFilter/{BlockName}_Drop`, owner in `DropScript.Player`; collect own selected drops before mining.
+- The server keeps **one outstanding claim per player** and enforces a **mining budget**: a fast
+  run is accepted until the budget drains, then every completion is refused until it refills
+  (~5.6 blocks/s sustained, measured 2026-12-10). Re-claiming a block whose completion was
+  refused restarts its mine timer - retry only `BlockMinedEvent` on the held claim.
 - Full details: `docs/game/protocol/mining.md`.

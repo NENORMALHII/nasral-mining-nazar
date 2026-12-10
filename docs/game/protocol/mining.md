@@ -558,3 +558,28 @@ is received, waits up to 6 heartbeats, and logs
 - StreamingEnabled caveat: if `workspace.StreamingEnabled` is true, a missing client block does
   not mean the block is missing on the server. `Surface.depth` and `Plan` would treat unloaded
   rock as air and dig into it. The bot assumes streaming is off.
+
+## Throughput ceiling (measured 2026-12-10, ultra-fast branch)
+
+The server enforces a **mining budget** on top of the per-block mine time:
+
+- Back-to-back `BlockEvent` (claim) + `BlockMinedEvent` (completion) on one block are accepted;
+  the block is removed ~0.11 s later, no waiting for `Dug` needed. A completion fired 0.01-0.05 s
+  after the claim breaks Dirt while the budget lasts.
+- One block every 0.075-0.15 s is fine for at least 120-150 blocks in a row (13/s and 5.6/s both
+  came out clean). At 20/s (0.05 s spacing) about 40% were refused, and after a long fast run
+  (~200-300 blocks) every completion is refused for a while - including a single manual one.
+  The state clears after a pause of some seconds and the per-block mine time is instant again,
+  so it is a budget/refill, not a depth or durability gate (tested on y cells 1-3 and 18-20:
+  both accepted a 0.05 s completion once the budget was full).
+- Practical sustained rate: **~5.6 blocks/s** with zero refusals. `src/main.lua` on the
+  `ultra-fast` branch paces one block per ~0.18 s (claim, 0.01 s settle, completion poll
+  0.1 s x3, `claimGap = 0.05`) and backs off `0.25 * streak` s after a refused block.
+- The server keeps **one outstanding claim per player**: a new claim replaces the old one, so a
+  block left claimed is released by the next claim. Re-claiming a block whose completion was
+  refused resets its mine timer, so a retry must repeat only `BlockMinedEvent` on the same claim;
+  a script that re-claims on every retry never completes the block and loops at full speed
+  (this was the "0 blocks/s after 180 blocks" bug).
+- Claim payload is `block.Name`; completion and release payloads are
+  `Util:vec3_tostring(MinePosition)` ("x,y,z" without spaces). Both matter only in mines whose
+  block names are formatted with spaces ("244, 0, -9").
