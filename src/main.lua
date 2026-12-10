@@ -41,9 +41,11 @@ local Config = {
     sellRemote = "SellResourceFunction",
     surfaceRemote = "TeleportToSurfaceFunction",
     surfaceY = 7960,
-    -- Selling is a surface trip, so it is amortised: a trip every `sellEvery`
-    -- mined blocks, or earlier when the backpack passes `sellFill`.
-    sellEvery = 600,
+    -- Selling is a surface trip (~4 s of no mining), so it is amortised: a trip
+    -- every `sellEvery` mined blocks, or earlier when the backpack passes
+    -- `sellFill`. Dirt drops are light (a few units per block), so a trip every
+    -- 600 blocks mostly sells ~100 Dirt and costs more than it gains.
+    sellEvery = 2500,
     sellFill = 0.85,
     sellCount = 100000,
 
