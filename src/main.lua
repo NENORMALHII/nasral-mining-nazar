@@ -46,6 +46,11 @@ local Config = {
     -- itself is still serialized, so poll `Dug` before completing.
     instantMine = true,
     instantClaimWait = 0.5,
+    -- A claim the server never registers is usually a race with another miner,
+    -- not a timing problem. Put that block on a cooldown instead of retrying it
+    -- forever and hammering the surface reset.
+    claimCooldown = 15,
+    rejectCooldown = 3,
 
     mushroomDelay = 0.35,
     mushroomIgnore = 5,
@@ -1590,6 +1595,9 @@ local Mining = {
     -- Share of the raw mine time added on top, derived from `rejects`.
     penalty = 0,
     resetRequested = false,
+    -- Block name -> { until, reason }, set when the server refuses a claim or a
+    -- completion. `Mining.why` hides the block until the cooldown expires.
+    blocked = {},
 }
 
 local BLOCKED = { Oil = true, Lava = true, Grass = true, Void = true }
@@ -2135,7 +2143,11 @@ function Mining.why(block)
         return cached.reason
     end
 
-    local reason = Mining.valid(block)
+    -- Blocks the server recently refused are treated as if another player held
+    -- them, so target selection and the planner skip them until the cooldown
+    -- expires.
+    local blocked = Mining.blocked[block.Name]
+    local reason = blocked and blocked.expires > now and blocked.reason or Mining.valid(block)
 
     whyCache[block] = { at = now, reason = reason }
     return reason
@@ -2180,6 +2192,147 @@ function Mining.remotes()
     Mining.blockEventRemote = ReplicatedStorage:FindFirstChild(Config.blockEvent)
     Mining.minedEventRemote = ReplicatedStorage:FindFirstChild(Config.minedEvent)
     return Mining.blockEventRemote, Mining.minedEventRemote
+end
+
+-- Put a block the server just refused on cooldown. `Mining.why` reports the
+-- reason ("claim" or "reject"), so target selection and the planner skip that
+-- block instead of retrying it every tick.
+function Mining.coolBlock(block, seconds, reason)
+    local now = os.clock()
+    local blocked = Mining.blocked
+
+    -- Drop expired entries before adding the new one so a long session does not
+    -- keep one string per failed block forever.
+    for name, entry in pairs(blocked) do
+        if entry.expires <= now then
+            blocked[name] = nil
+        end
+    end
+
+    blocked[block.Name] = { expires = now + seconds, reason = reason or "claim" }
+end
+
+function Mining.coolClaim(block)
+    Mining.coolBlock(block, Config.claimCooldown, "claim")
+end
+
+-- Shared reject accounting: streak, proportional penalty, a per-block cooldown
+-- for a claim the server never registered, and the surface reset once the same
+-- failure repeats `maxRejects` times.
+function Mining.rejectBlock(block, kind, waitTime)
+    -- Missing remotes are a client-side problem, not a server refusal: do not
+    -- grow the reject streak or hide the block for it.
+    if kind == "remotes" then
+        logWarn("remotes not found")
+        return
+    end
+
+    Mining.rejects += 1
+    Mining.punish()
+
+    if kind == "claim" then
+        Mining.coolClaim(block)
+
+        logWarn(("claim not registered %s type=%s streak=%d cooldown=%ds"):format(
+            block.Name,
+            tostring(typeOf(block)),
+            Mining.rejects,
+            Config.claimCooldown
+        ))
+    else
+        Mining.coolBlock(block, Config.rejectCooldown, "reject")
+
+        logWarn(("server rejected %s type=%s base=%.2f wait=%.3f streak=%d penalty=%.1f%% cooldown=%ds"):format(
+            block.Name,
+            tostring(typeOf(block)),
+            Mining.baseMineTime,
+            waitTime or 0,
+            Mining.rejects,
+            Mining.penalty * 100,
+            Config.rejectCooldown
+        ))
+    end
+
+    if Mining.rejects >= Config.maxRejects then
+        Mining.resetRequested = true
+        logWarn(("%d rejects in a row, requesting surface reset"):format(Mining.rejects))
+    end
+end
+
+-- Claim + complete one block. Assumes `Mining.why` is nil and the block is in
+-- range. Returns true when the server removed it, otherwise `false, kind`:
+--   "claim"  - the claim never registered (usually another miner holds it)
+--   "reject" - the claim registered but the completion was refused
+--   "remotes" - the mining remotes are missing
+function Mining.breakBlock(block, waitTime)
+    local position = block:GetAttribute(Game.attrMinePosition)
+    local blockEvent, minedEvent = Mining.remotes()
+
+    if not position or not blockEvent or not minedEvent then
+        return false, "remotes"
+    end
+
+    local name = vec3ToString(position)
+
+    if Config.instantMine then
+        -- The server only rejects a completion that arrives before the claim.
+        -- `Dug == LocalPlayer.Name` proves the claim is registered, so complete
+        -- immediately instead of waiting the advertised mine time.
+        blockEvent:FireServer(block.Name, { dug = true })
+
+        local claimed = false
+        local deadline = os.clock() + Config.instantClaimWait
+        local me = Players.LocalPlayer.Name
+
+        while os.clock() < deadline do
+            local dug = block:FindFirstChild("Dug")
+
+            if dug and dug.Value == me then
+                claimed = true
+                break
+            end
+
+            if not block.Parent then
+                break
+            end
+
+            task.wait()
+        end
+
+        if not block.Parent then
+            return true
+        end
+
+        if not claimed then
+            blockEvent:FireServer(name, { dug = false })
+            return false, "claim"
+        end
+    else
+        -- Everything after BlockEvent counts against the server's mine time, so
+        -- the old post-event "swing" delay was pure dead time and is gone.
+        task.wait(waitTime or Mining.waitTime(block))
+
+        if not block.Parent then
+            return true
+        end
+    end
+
+    minedEvent:FireServer({ blockName = name })
+
+    -- Frame granularity instead of a fixed 0.05 s poll: the removal is the only
+    -- thing the next `BlockEvent` waits for, so a 3-frame poll added up to
+    -- ~50 ms per block.
+    local deadline = os.clock() + Config.mineRejectGrace
+    while block.Parent and os.clock() < deadline do
+        task.wait()
+    end
+
+    if block.Parent then
+        blockEvent:FireServer(name, { dug = false })
+        return false, "reject"
+    end
+
+    return true
 end
 
 function Mining.mine(character, block)
@@ -2232,99 +2385,15 @@ function Mining.mine(character, block)
         return false
     end
 
-    blockEvent:FireServer(block.Name, { dug = true })
+    local ok, kind = Mining.breakBlock(block, waitTime)
 
-    if Config.instantMine then
-        -- The server only rejects a completion that arrives before the claim.
-        -- `Dug == LocalPlayer.Name` proves the claim is registered, so complete
-        -- immediately instead of waiting the advertised mine time.
-        local claimed = false
-        local deadline = os.clock() + Config.instantClaimWait
-        local me = Players.LocalPlayer.Name
-
-        while os.clock() < deadline do
-            local dug = block:FindFirstChild("Dug")
-
-            if dug and dug.Value == me then
-                claimed = true
-                break
-            end
-
-            if not block.Parent then
-                break
-            end
-
-            task.wait()
-        end
-
-        if not block.Parent then
-            Mining.confirm()
-            return true
-        end
-
-        if not claimed then
-            blockEvent:FireServer(vec3ToString(position), { dug = false })
-            Mining.rejects += 1
-            Mining.punish()
-
-            logWarn(("claim not registered %s type=%s streak=%d"):format(
-                block.Name,
-                tostring(typeOf(block)),
-                Mining.rejects
-            ))
-
-            if Mining.rejects >= Config.maxRejects then
-                Mining.resetRequested = true
-                logWarn(("%d rejects in a row, requesting surface reset"):format(Mining.rejects))
-            end
-
-            return false
-        end
-    else
-        -- Everything after BlockEvent counts against the server's mine time, so
-        -- the old post-event "swing" delay was pure dead time and is gone.
-        task.wait(waitTime)
-
-        if not block.Parent then
-            Mining.confirm()
-            return true
-        end
+    if ok then
+        Mining.confirm()
+        return true
     end
 
-    minedEvent:FireServer({ blockName = vec3ToString(position) })
-
-    -- Frame granularity instead of a fixed 0.05 s poll: the removal is the only
-    -- thing the next `BlockEvent` waits for, so a 3-frame poll added up to
-    -- ~50 ms per block.
-    local deadline = os.clock() + Config.mineRejectGrace
-    while block.Parent and os.clock() < deadline do
-        task.wait()
-    end
-
-    if block.Parent then
-        blockEvent:FireServer(vec3ToString(position), { dug = false })
-        Mining.rejects += 1
-        Mining.punish()
-
-        logWarn(("server rejected %s type=%s base=%.2f wait=%.3f streak=%d penalty=%.1f%%"):format(
-            block.Name,
-            tostring(typeOf(block)),
-            Mining.baseMineTime,
-            waitTime,
-            Mining.rejects,
-            Mining.penalty * 100
-        ))
-
-        if Mining.rejects >= Config.maxRejects then
-            Mining.resetRequested = true
-            logWarn(("%d rejects in a row, requesting surface reset"):format(Mining.rejects))
-        end
-
-        return false
-    end
-
-    Mining.confirm()
-    return true
+    Mining.rejectBlock(block, kind, waitTime)
+    return false
 end
 
 ---------------------------------------------------------------------------
@@ -4190,40 +4259,39 @@ function MushroomNode.ignore(box)
 end
 
 ---------------------------------------------------------------------------
--- Experimental
+-- Multi mine
 ---------------------------------------------------------------------------
 --
--- Opt-in features that may be refused by the server. They stay behind a saved
--- toggle and never run in the normal mining path until they prove safe.
+-- The server serializes claims per player: only one `dug = true` can be
+-- outstanding at a time, so claiming a whole 3x3 batch and completing it later
+-- leaves every claim except one refused. A cluster is therefore mined as a
+-- chain of claim -> complete pairs, one block at a time.
 
-local Experimental = {
-    multiMine = false,
+local Multi = {
+    enabled = false,
 }
 
 -- A plus inside the 3x3 cell layer around the target: the target itself plus
 -- its four horizontal neighbours (5 blocks).
-Experimental.multiOffsets = {
+Multi.offsets = {
     Vector3.new(1, 0, 0),
     Vector3.new(-1, 0, 0),
     Vector3.new(0, 0, 1),
     Vector3.new(0, 0, -1),
 }
 
-function Experimental.setMultiMine(enabled)
-    Experimental.multiMine = enabled == true
+function Multi.setEnabled(enabled)
+    Multi.enabled = enabled == true
 end
 
--- Claim the target and up to four horizontal neighbours in one mine window.
--- Each block still gets its own `BlockEvent` / `BlockMinedEvent`, and the
--- server may accept or reject each claim independently, so a partial result is
--- normal. One batch counts as one rejection for the adaptive penalty.
-function Experimental.mineMany(character, center)
+function Multi.mine(character, center)
     Watchdog.mark("mine")
-    local blockEvent, minedEvent = Mining.remotes()
 
-    if not blockEvent or not minedEvent then
-        logWarn("remotes not found")
-        return false
+    local liquid, liquidCell = Mining.clearLiquid(center)
+    if liquid then
+        logWarn(("liquid %s beside %s: destroyed locally, teleport to its centre"):format(
+            liquid, center.Name))
+        Movement.jump(character, Blocks.standPoint(liquidCell))
     end
 
     local cell = Blocks.toBlock(center.Position)
@@ -4242,27 +4310,16 @@ function Experimental.mineMany(character, center)
             return
         end
 
-        local position = block:GetAttribute(Game.attrMinePosition)
-        if not position then
+        if not block:GetAttribute(Game.attrMinePosition) then
             return
         end
 
-        local liquid, liquidCell = Mining.clearLiquid(block)
-        if liquid then
-            logWarn(("liquid %s beside %s: destroyed locally, teleport to its centre"):format(
-                liquid, block.Name))
-            Movement.jump(character, Blocks.standPoint(liquidCell))
-        end
-
-        table.insert(targets, {
-            block = block,
-            name = vec3ToString(position),
-        })
+        targets[#targets + 1] = block
     end
 
     add(center)
 
-    for _, offset in ipairs(Experimental.multiOffsets) do
+    for _, offset in ipairs(Multi.offsets) do
         add(Blocks.at(xyzToString(cell.X + offset.X, cell.Y + offset.Y, cell.Z + offset.Z)))
     end
 
@@ -4270,79 +4327,45 @@ function Experimental.mineMany(character, center)
         return false
     end
 
-    for _, target in ipairs(targets) do
-        blockEvent:FireServer(target.block.Name, { dug = true })
-    end
+    local mined = 0
+    local refused = 0
+    local lastKind
 
-    local longest = 0
+    for _, block in ipairs(targets) do
+        -- The previous break can remove a neighbour's support or another player
+        -- can claim it, so every block is re-checked right before its own pair.
+        if block.Parent and Mining.why(block) == nil and Mining.inRange(character, block) then
+            local ok, kind = Mining.breakBlock(block)
 
-    for _, target in ipairs(targets) do
-        longest = math.max(longest, Mining.mineTime(target.block))
-    end
-
-    -- One ping sample and one jitter for the whole batch; the longest mine time
-    -- keeps every claim at or above its own server requirement, and each one
-    -- carries the same reject penalty (a share of its own mine time).
-    local margin = Mining.waitTime(center) - Mining.mineTime(center) * (1 + Mining.penalty)
-    local waitTime = longest * (1 + Mining.penalty) + margin
-
-    logPrint(("experimental multi-mine %d/%d wait=%.2f"):format(
-        #targets, #Experimental.multiOffsets + 1, waitTime))
-
-    task.wait(waitTime)
-
-    local pending = {}
-    local removed = 0
-
-    for _, target in ipairs(targets) do
-        if target.block.Parent then
-            minedEvent:FireServer({ blockName = target.name })
-            pending[#pending + 1] = target
-        else
-            Mining.confirm()
-            removed += 1
-        end
-    end
-
-    local deadline = os.clock() + Config.mineRejectGrace
-
-    while #pending > 0 and os.clock() < deadline do
-        task.wait()
-
-        for index = #pending, 1, -1 do
-            if not pending[index].block.Parent then
-                table.remove(pending, index)
+            if ok then
                 Mining.confirm()
-                removed += 1
+                mined += 1
+            else
+                refused += 1
+                lastKind = kind or "reject"
+
+                if kind == "claim" then
+                    Mining.coolClaim(block)
+                else
+                    Mining.coolBlock(block, Config.rejectCooldown, "reject")
+                end
             end
         end
     end
 
-    if #pending > 0 then
-        for _, target in ipairs(pending) do
-            blockEvent:FireServer(target.name, { dug = false })
-        end
-
-        -- A partial batch means the server refused some concurrent claims, not
-        -- that the timing was early: keep the single-block margin untouched and
-        -- only punish a batch where nothing was mined.
-        if removed == 0 then
-            Mining.rejects += 1
-            Mining.punish()
-
-            logWarn(("experimental multi-mine: 0/%d mined, streak=%d penalty=%.1f%%"):format(
-                #targets, Mining.rejects, Mining.penalty * 100))
-
-            if Mining.rejects >= Config.maxRejects then
-                Mining.resetRequested = true
-            end
+    if mined > 0 then
+        if refused > 0 then
+            logWarn(("multi-mine: %d/%d mined, %d refused"):format(mined, #targets, refused))
         else
-            logWarn(("experimental multi-mine: %d/%d mined, %d refused"):format(
-                removed, #targets, #pending))
+            logPrint(("multi-mine: %d/%d mined"):format(mined, #targets))
         end
+
+        return true
     end
 
-    return removed > 0
+    logWarn(("multi-mine: 0/%d mined"):format(#targets))
+    Mining.rejectBlock(center, lastKind or "reject")
+    return false
 end
 
 ---------------------------------------------------------------------------
@@ -4740,9 +4763,9 @@ end
 
 -- Root hold + pickaxe prepare + timing for one block. Hoisted out of the Farm
 -- step so the old nested `mine` closure is not re-allocated every tick.
--- `useExperimental` is only set by the ore-target call site; plan and down digs
--- keep the single-block path.
-local function mineTarget(character, block, useExperimental)
+-- `useMulti` is only set by the ore-target call site; plan and down digs keep
+-- the single-block path.
+local function mineTarget(character, block, useMulti)
     if not block or not block.Parent then
         return false
     end
@@ -4760,8 +4783,8 @@ local function mineTarget(character, block, useExperimental)
 
     local ok, result
 
-    if useExperimental and Experimental.multiMine then
-        ok, result = pcall(Experimental.mineMany, character, block)
+    if useMulti and Multi.enabled then
+        ok, result = pcall(Multi.mine, character, block)
     else
         ok, result = pcall(Mining.mine, character, block)
     end
@@ -5587,6 +5610,11 @@ Settings.define("collectDrops", {
     apply = function(value) Config.collectDrops = value end,
 })
 
+Settings.define("multiMine", {
+    kind = "bool", default = Multi.enabled,
+    apply = function(value) Multi.setEnabled(value) end,
+})
+
 Settings.define("oreNames", {
     kind = "names", default = "all",
 })
@@ -5640,11 +5668,6 @@ Settings.define("logsWindow", {
 Settings.define("antiAfk", {
     kind = "bool", default = true,
     apply = function(value) AntiAfk.set(value) end,
-})
-
-Settings.define("experimentalMultiMine", {
-    kind = "bool", default = false,
-    apply = function(value) Experimental.setMultiMine(value) end,
 })
 
 ---------------------------------------------------------------------------
@@ -6036,6 +6059,7 @@ function Ui.create()
     local savedTween = Settings.read("tweenSpeed")
     local savedInstantMine = Settings.read("instantMine")
     local savedCollectDrops = Settings.read("collectDrops")
+    local savedMultiMine = Settings.read("multiMine")
     local savedVerbose = Settings.read("verboseLogs")
     local savedRejoin = Settings.read("autoRejoin")
     local savedSellEnabled = Settings.read("sellEnabled")
@@ -6126,6 +6150,16 @@ function Ui.create()
 
     miningSection:addToggle("Collect drops", savedCollectDrops, function(state)
         Settings.write("collectDrops", state)
+    end)
+
+    -- Multi mine is its own feature: it mines a 5-block plus around the target
+    -- with one claim/complete pair per block, so it is not a targeting option
+    -- like the ore selection above.
+    local multiSection = miningPage:addSection("Multi mine")
+
+    multiSection:addToggle("Mine 5 blocks (3x3)", savedMultiMine, function(state)
+        Settings.write("multiMine", state)
+        logPrint("multi-mine " .. (state and "on" or "off"))
     end)
 
     local sellPage = window:addPage("Auto sell")
@@ -6222,14 +6256,6 @@ function Ui.create()
     forgeFuelWidget.build(forgeFuelSection)
     Forge.bindFuel(forgeFuelWidget, forgeFuels)
     Settings.bindSelection("forgeFuels", forgeFuels, forgeFuelWidget)
-
-    local experimentalPage = window:addPage("Experimental")
-    local multiMineSection = experimentalPage:addSection("Multi mine")
-
-    multiMineSection:addToggle("Mine 5 blocks (3x3)", Settings.read("experimentalMultiMine"), function(state)
-        Settings.write("experimentalMultiMine", state)
-        logPrint("experimental multi-mine " .. (state and "on" or "off"))
-    end)
 
     local sessionPage = window:addPage("Session")
     local rejoinSection = sessionPage:addSection("Auto rejoin")
