@@ -11,23 +11,25 @@ local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 
 local Config = {
-    -- Measured on Dirt in world 0 (2026-12-10): the server credits the block's
-    -- mine time itself and enforces a mining budget. A fast run is fine until
-    -- the budget drains (~5-6 blocks/s sustained), then completions are refused
-    -- until it refills; two remotes back to back on one block are accepted.
-    -- So one claim per block, a short retry loop on that claim, and a release
-    -- on a miss - never a re-claim of the same block, that only restarts the
-    -- timer and loops forever.
-    claimSettle = 0.01,
-    completeAttempts = 3,
-    completePoll = 0.1,
-    claimGap = 0.05,
+    -- Measured on Dirt in world 0 (2026-12-10): the server needs about 0.04 s
+    -- between the claim and the completion, and another ~0.04 s between the
+    -- completion and the next claim - a new claim replaces the player's lock, so
+    -- a completion still in flight is dropped. 0.045 + 0.04 ran 93 blocks in a
+    -- row with no refusals, while 0.035/0.04 and 0.045/0.03 lost 30-50%. There
+    -- is no separate per-second budget: a steady ~10 blocks/s is clean.
+    claimSettle = 0.04,
+    completeWait = 0.04,
+    inflightCool = 0.3,
+    verifyAfter = 0.6,
     coolTime = 1.0,
 
+    -- A scan of the whole dirt index costs ~10 ms, so one scan fills a queue of
+    -- the nearest reachable blocks and the loop mines them back to back.
+    batchSize = 8,
     reachMargin = 4,
     defaultReach = 21,
     teleportWait = 0.12,
-    reindexEvery = 10,
+    reindexEvery = 20,
 
     dirt = "Dirt",
     mineName = "Mine",
@@ -625,57 +627,78 @@ local function cellString(block)
     return block.Name
 end
 
--- The server credits the block's mine time on its own clock and also enforces a
--- mining budget: a fast run works until the budget runs dry, then completions
--- are refused until it refills (~5-6 blocks/s sustained, measured 2026-12-10).
--- So: one claim, a completion retry loop on that claim, and a release on a miss.
+-- Fire and forget: claim with the instance name, complete with the cell string
+-- and let the next block wait out the two ~0.04 s windows the server needs. The
+-- block is gone ~0.11 s later, which the farm's `watch` sweep verifies.
+--
+-- Do not spin on the clock to shave the frame rounding off these waits: a busy
+-- loop starves the remote flush and the claims stop registering (measured: 47
+-- blocks, then every completion refused).
 local function mine(block)
     local blockEvent, minedEvent = remotes()
     if not blockEvent or not minedEvent then
-        return false, "remotes"
+        return false
     end
 
-    local me = Players.LocalPlayer.Name
-    local cell = cellString(block)
-
-    -- Claim with the instance name, complete with the cell string, exactly like
-    -- the official pickaxe script.
     blockEvent:FireServer(block.Name, { dug = true })
     task.wait(Config.claimSettle)
+    minedEvent:FireServer({ blockName = cellString(block) })
+    task.wait(Config.completeWait)
 
-    for _ = 1, Config.completeAttempts do
-        minedEvent:FireServer({ blockName = cell })
+    return true
+end
 
-        local deadline = os.clock() + Config.completePoll
+-- One pass over the dirt index costs ~10 ms on a full mine, so a scan fills a
+-- whole queue of the nearest reachable blocks instead of one per block.
+local function fillQueue(queue, character)
+    local root = character.PrimaryPart
+    if not root then
+        return 0
+    end
 
-        while block.Parent and os.clock() < deadline do
-            local dug = block:FindFirstChild("Dug")
+    local limit = reach()
+    local maxDistance = limit * limit
+    local now = os.clock()
+    local origin = root.Position
+    local found = {}
 
-            if dug and dug.Value ~= "" and dug.Value ~= me then
-                blockEvent:FireServer(cell, { dug = false })
-                return false, "claim"
+    for _, block in ipairs(Mine.parts) do
+        local blockedUntil = Cooldown[block.Name]
+
+        if block.Parent and (not blockedUntil or blockedUntil <= now) then
+            local delta = block.Position - origin
+            local distance = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+
+            if distance <= maxDistance and not besideLiquid(block) then
+                found[#found + 1] = { block = block, distance = distance }
             end
-
-            task.wait()
-        end
-
-        if not block.Parent then
-            return true
         end
     end
 
-    blockEvent:FireServer(cell, { dug = false })
-    return false, "reject"
+    table.sort(found, function(a, b)
+        return a.distance < b.distance
+    end)
+
+    local count = math.min(#found, Config.batchSize)
+
+    for i = 1, count do
+        queue[i] = found[i].block
+    end
+
+    for i = #queue, count + 1, -1 do
+        queue[i] = nil
+    end
+
+    return count
 end
 
-local function nearest(character, requireReach, skip)
+-- Nearest dirt ignoring the reach limit: the teleport target.
+local function nearestAny(character)
     local root = character.PrimaryPart
     if not root then
         return nil
     end
 
-    local limit = reach()
-    local maxDistance = limit * limit
     local now = os.clock()
     local origin = root.Position
     local best, bestDistance
@@ -683,16 +706,11 @@ local function nearest(character, requireReach, skip)
     for _, block in ipairs(Mine.parts) do
         local blockedUntil = Cooldown[block.Name]
 
-        if block.Parent and (not blockedUntil or blockedUntil <= now)
-            and not (skip and skip[block.Name])
-        then
+        if block.Parent and (not blockedUntil or blockedUntil <= now) and not besideLiquid(block) then
             local delta = block.Position - origin
             local distance = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
 
-            if (not requireReach or distance <= maxDistance)
-                and (not bestDistance or distance < bestDistance)
-                and not besideLiquid(block)
-            then
+            if not bestDistance or distance < bestDistance then
                 best, bestDistance = block, distance
             end
         end
@@ -721,9 +739,28 @@ function StartFarm()
     task.spawn(function()
         logInfo("farm on")
 
-        local lastClaim = 0
+        local queue = {}
+        local watch = {}
         local lastReport = 0
-        local streak = 0
+
+        -- Every mine() is fire-and-forget, so a sweep checks that the block
+        -- actually disappeared. One that is still standing after `verifyAfter`
+        -- was refused: count the miss and cool the block down.
+        local function sweep(now)
+            for i = #watch, 1, -1 do
+                local entry = watch[i]
+
+                if not entry.block.Parent then
+                    table.remove(watch, i)
+                    Stats.mined += 1
+                elseif now - entry.at > Config.verifyAfter then
+                    table.remove(watch, i)
+                    Stats.fails += 1
+                    Cooldown[entry.block.Name] = now + Config.coolTime
+                    logWarn(("miss %s"):format(entry.block.Name))
+                end
+            end
+        end
 
         while State.farm and not Session.stopped do
             if Busy then
@@ -746,16 +783,15 @@ function StartFarm()
             end
 
             local now = os.clock()
+            sweep(now)
 
             if now - Mine.indexedAt > Config.reindexEvery or #Mine.parts == 0 then
                 Mine.index()
-                now = os.clock()
+                queue = {}
             end
 
-            local block = nearest(character, true)
-
-            if not block then
-                local target = nearest(character, false)
+            if #queue == 0 and fillQueue(queue, character) == 0 then
+                local target = nearestAny(character)
 
                 if target then
                     teleport(root, target)
@@ -769,37 +805,31 @@ function StartFarm()
                 continue
             end
 
+            local block = table.remove(queue, 1)
+
+            if not block or not block.Parent then
+                continue
+            end
+
             if not heldPickaxe(character) then
                 equipPickaxe(character)
             end
 
-            local gap = lastClaim + Config.claimGap - now
-            if gap > 0 then
-                task.wait(gap)
-            end
-
             Mine.lastPos = block.Position
-            local ok, kind = mine(block)
-            lastClaim = os.clock()
+            local ok = mine(block)
+            Cooldown[block.Name] = os.clock() + Config.inflightCool
 
             if ok then
-                streak = 0
-                Stats.mined += 1
+                table.insert(watch, { block = block, at = os.clock() })
             else
-                streak += 1
                 Stats.fails += 1
-                Cooldown[block.Name] = lastClaim + Config.coolTime
-
-                -- The budget is dry: hammering the same instant only burns
-                -- events, so pause for a moment and let it refill.
-                if kind == "reject" then
-                    task.wait(math.min(0.25 * streak, 2))
-                end
+                task.wait(0.1)
             end
 
-            if lastClaim - lastReport >= 5 then
-                lastReport = lastClaim
-                local elapsed = math.max(lastClaim - Stats.startedAt, 0.001)
+            now = os.clock()
+            if now - lastReport >= 5 then
+                lastReport = now
+                local elapsed = math.max(now - Stats.startedAt, 0.001)
                 logInfo(("mined %d fails %d (%.1f/s)"):format(
                     Stats.mined, Stats.fails, Stats.mined / elapsed))
             end

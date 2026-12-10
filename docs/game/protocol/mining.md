@@ -561,25 +561,27 @@ is received, waits up to 6 heartbeats, and logs
 
 ## Throughput ceiling (measured 2026-12-10, ultra-fast branch)
 
-The server enforces a **mining budget** on top of the per-block mine time:
+The limiter is the **order in which the server processes the two remotes**, not a per-second
+budget. A completion is accepted only while the claim it belongs to is still the player's at the
+moment the completion is handled. A new claim replaces that lock, so a completion still in flight
+is dropped by the next claim, and a claim that has not been applied yet cannot be completed.
 
-- Back-to-back `BlockEvent` (claim) + `BlockMinedEvent` (completion) on one block are accepted;
-  the block is removed ~0.11 s later, no waiting for `Dug` needed. A completion fired 0.01-0.05 s
-  after the claim breaks Dirt while the budget lasts.
-- One block every 0.075-0.15 s is fine for at least 120-150 blocks in a row (13/s and 5.6/s both
-  came out clean). At 20/s (0.05 s spacing) about 40% were refused, and after a long fast run
-  (~200-300 blocks) every completion is refused for a while - including a single manual one.
-  The state clears after a pause of some seconds and the per-block mine time is instant again,
-  so it is a budget/refill, not a depth or durability gate (tested on y cells 1-3 and 18-20:
-  both accepted a 0.05 s completion once the budget was full).
-- Practical sustained rate: **~5.6 blocks/s** with zero refusals. `src/main.lua` on the
-  `ultra-fast` branch paces one block per ~0.18 s (claim, 0.01 s settle, completion poll
-  0.1 s x3, `claimGap = 0.05`) and backs off `0.25 * streak` s after a refused block.
-- The server keeps **one outstanding claim per player**: a new claim replaces the old one, so a
-  block left claimed is released by the next claim. Re-claiming a block whose completion was
-  refused resets its mine timer, so a retry must repeat only `BlockMinedEvent` on the same claim;
-  a script that re-claims on every retry never completes the block and loops at full speed
-  (this was the "0 blocks/s after 180 blocks" bug).
+- Two windows of roughly 0.04 s: claim -> completion, and completion -> next claim. Success on
+  Dirt, 30-120 blocks per run: 0.03/0.03 = 26%, 0.035/0.03 = 57%, 0.04/0.04 = 98%,
+  0.045/0.04 = 100%. The post-completion window is the stricter of the two (0.045/0.03 = 70%).
+- A steady 0.04/0.04 cadence - two remote events per block, one block every ~0.08 s - ran 100+
+  blocks in a row at ~10 blocks/s in a bare loop, and ~9 blocks/s in `src/main.lua` (the rest is
+  the dirt scan, the pickaxe check and the frame rounding of `task.wait`).
+- Bursts do not beat it. 30 claim+completion pairs fired 10 ms apart broke 11 blocks in 0.3 s and
+  then every completion was refused, because pairs fired faster than the windows collide with each
+  other. The burst looks like ~34/s for a third of a second, but the average is below the paced
+  loop, so `src/main.lua` paces instead of bursting.
+- Do not busy-spin on `os.clock` to shave the `task.wait` frame rounding. A spin between the claim
+  and the completion starves the remote flush; the two events end up in one batch and after ~47
+  blocks every completion is refused for a minute or two. The flag clears by itself - a single
+  slow claim (0.2 s settle) works again afterwards.
+- One outstanding claim per player is real: 10 claims 50 ms apart leave `Dug` on the last block
+  only, and a completion wave over all 10 breaks just that one.
 - Claim payload is `block.Name`; completion and release payloads are
   `Util:vec3_tostring(MinePosition)` ("x,y,z" without spaces). Both matter only in mines whose
   block names are formatted with spaces ("244, 0, -9").

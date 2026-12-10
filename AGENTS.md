@@ -83,8 +83,9 @@ custom ScreenGui (status, log, F1 farm, F2 sell, RightCtrl console).
 - Liquid hack: `Mining.clearLiquid` checks all 6 neighbours for `Oil`/`Lava` and `:Destroy()`s the first liquid block locally; the bot then teleports to that liquid cell centre (`Movement.jump` + `Blocks.standPoint(cell)`) and mines the target normally. Nothing else is done. No spill check is sent, since the rule lives only in `StartMining`; `:Destroy()` is client-side only and the server keeps its copy.
 - Movement: mine without moving. Only blocks within `MaxDistance - 4` are targeted; dig straight down otherwise; if the down block fails `Mining.why` (blocked type, foreign `Dug`, Bedrock), jump one column sideways instead of idling. Loot teleports use `Movement.jump` and set `Movement.lastMoveAt`; a `moveCooldown` blocks the next `BlockEvent`. `Movement.settle` is only for tween moves. `LinearVelocity`/`AlignPosition` with `PlatformStand` cause tumbling.
 - Drops: `workspace.TargetFilter/{BlockName}_Drop`, owner in `DropScript.Player`; collect own selected drops before mining.
-- The server keeps **one outstanding claim per player** and enforces a **mining budget**: a fast
-  run is accepted until the budget drains, then every completion is refused until it refills
-  (~5.6 blocks/s sustained, measured 2026-12-10). Re-claiming a block whose completion was
-  refused restarts its mine timer - retry only `BlockMinedEvent` on the held claim.
+- The server keeps **one outstanding claim per player** (a new claim replaces the old lock) and
+  needs **two ~0.04 s windows** per block: claim -> completion and completion -> next claim. A
+  completion that arrives before its claim is processed, or after the next claim replaced it, is
+  dropped. 0.04/0.04 runs clean at ~9-10 blocks/s (measured 2026-12-10); faster pairs collide and
+  a long burst gets every completion refused for a minute or two.
 - Full details: `docs/game/protocol/mining.md`.
