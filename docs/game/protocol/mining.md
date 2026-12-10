@@ -33,7 +33,15 @@ Server side is not in the place dump, so server checks below are inferred.
   re-checks distance on `BlockMinedEvent`.
 - `Dug` acts as a soft lock: set by the server on `dug = true`, released on `dug = false`
   or completion. Test scripts should skip blocks claimed by other players.
-- Mine time must elapse before `BlockMinedEvent`, otherwise the server may drop the request.
+- **The server does not enforce the advertised mine time.** Verified live on 2026-12-10:
+  `BlockMinedEvent` fired immediately after `Dug` flipped to the local player still breaks
+  the block and spawns its loot drop. The only server-side requirement is ordering: the
+  claim must be registered first, so wait for `Dug == LocalPlayer.Name` (about 0.09–0.11 s)
+  and skip the `mineTime` sleep entirely.
+- Loot does not go to the inventory directly. `workspace.TargetFilter/{BlockName}_Drop`
+  spawns at the broken block, and the player has to touch it (`PivotTo` onto the part)
+  for the resource to be added. `DropScript.Player` may replicate slightly later than
+  the model itself.
 - Teleporting into solid rock can eject the character. `PivotTo` is safe; `LinearVelocity`
   with `PlatformStand` makes the character tumble.
 

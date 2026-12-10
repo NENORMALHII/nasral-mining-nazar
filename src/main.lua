@@ -29,6 +29,12 @@ local Config = {
     mineSwingMax = 0.05,
     mineRejectGrace = 0.8,
 
+    -- Instant mine: the live server accepts `BlockMinedEvent` right after the
+    -- claim registered and does not enforce the advertised mine time. The claim
+    -- itself is still serialized, so the code polls `Dug` before completing.
+    instantMine = true,
+    instantClaimWait = 0.5,
+
     mushroomDelay = 0.35,
     mushroomIgnore = 5,
 
@@ -74,6 +80,7 @@ local Config = {
     lootDwell = 0.12,
     lootSpawnWait = 0.3,
     lootSyncInterval = 0.4,
+    collectDrops = true,
 
     sellRemote = "SellResourceFunction",
     sellCapacity = 200,
@@ -1737,16 +1744,19 @@ function Mining.mine(character, block)
     local preSwing = Mining.preSwingDelay()
     local swing = Mining.swingDelay()
 
-    logPrint(("mine %s (%s) base=%.2f wait=%.2f pre=%.2f swing=%.2f"):format(
+    logPrint(("mine %s (%s) %s base=%.2f wait=%.2f pre=%.2f swing=%.2f"):format(
         block.Name,
         tostring(typeOf(block)),
+        Config.instantMine and "instant" or "timed",
         Mining.baseMineTime,
         waitTime,
         preSwing,
         swing
     ))
 
-    task.wait(preSwing)
+    if not Config.instantMine then
+        task.wait(preSwing)
+    end
 
     if not block.Parent then
         return false
@@ -1754,12 +1764,58 @@ function Mining.mine(character, block)
 
     blockEvent:FireServer(block.Name, { dug = true })
 
-    task.wait(swing)
-    task.wait(waitTime)
+    if Config.instantMine then
+        -- The server only rejects a completion that arrives before the claim.
+        -- `Dug == LocalPlayer.Name` proves the claim is registered, so we can
+        -- complete immediately instead of waiting the advertised mine time.
+        local claimed = false
+        local deadline = os.clock() + Config.instantClaimWait
+        local me = Players.LocalPlayer.Name
 
-    if not block.Parent then
-        Mining.rejects = 0
-        return true
+        while os.clock() < deadline do
+            local dug = block:FindFirstChild("Dug")
+
+            if dug and dug.Value == me then
+                claimed = true
+                break
+            end
+
+            if not block.Parent then
+                break
+            end
+
+            task.wait(0.01)
+        end
+
+        if not block.Parent then
+            Mining.rejects = 0
+            return true
+        end
+
+        if not claimed then
+            blockEvent:FireServer(vec3ToString(position), { dug = false })
+            Mining.rejects += 1
+            logWarn(("claim not registered %s type=%s streak=%d"):format(
+                block.Name,
+                tostring(typeOf(block)),
+                Mining.rejects
+            ))
+
+            if Mining.rejects >= Config.maxRejects then
+                Mining.resetRequested = true
+                logWarn(("%d rejects in a row, requesting surface reset"):format(Mining.rejects))
+            end
+
+            return false
+        end
+    else
+        task.wait(swing)
+        task.wait(waitTime)
+
+        if not block.Parent then
+            Mining.rejects = 0
+            return true
+        end
     end
 
     minedEvent:FireServer({ blockName = vec3ToString(position) })
@@ -3631,11 +3687,13 @@ local FarmMode = Mode.new("Farm", function(self)
         return
     end
 
-    -- 1. Loot first: teleport to every own drop immediately.
-    Loot.sync(true)
+    -- 1. Loot first: teleport to every own drop immediately (optional toggle).
+    if Config.collectDrops then
+        Loot.sync(true)
 
-    if Loot.count() > 0 then
-        Loot.collectAll(character)
+        if Loot.count() > 0 then
+            Loot.collectAll(character)
+        end
     end
 
     -- Do not fire BlockEvent in the same tick as any teleport.
@@ -3677,7 +3735,10 @@ local FarmMode = Mode.new("Farm", function(self)
             return false
         end
 
-        task.wait(Config.lootSpawnWait)
+        if Config.collectDrops then
+            task.wait(Config.lootSpawnWait)
+        end
+
         return true
     end
 
@@ -4192,6 +4253,16 @@ Settings.define("instantMove", {
     apply = function(value) Config.instantMove = value end,
 })
 
+Settings.define("instantMine", {
+    kind = "bool", default = Config.instantMine,
+    apply = function(value) Config.instantMine = value end,
+})
+
+Settings.define("collectDrops", {
+    kind = "bool", default = Config.collectDrops,
+    apply = function(value) Config.collectDrops = value end,
+})
+
 Settings.define("tweenSpeed", {
     kind = "number", min = 20, max = 400, round = 1, default = Config.tweenSpeed,
     apply = function(value) Config.tweenSpeed = value end,
@@ -4606,6 +4677,8 @@ function Ui.create()
     local savedMode = Settings.read("mode")
     local savedEnabled = Settings.read("farmEnabled")
     local savedInstant = Settings.read("instantMove")
+    local savedInstantMine = Settings.read("instantMine")
+    local savedCollectDrops = Settings.read("collectDrops")
     local savedTween = Settings.read("tweenSpeed")
     local savedVerbose = Settings.read("verboseLogs")
     local savedRejoin = Settings.read("autoRejoin")
@@ -4679,6 +4752,16 @@ function Ui.create()
     oreWidget.build(oreSection)
     Ores.bindSelection(oreWidget, names)
     Settings.bindSelection("oreNames", names, oreWidget)
+
+    oreSection:addToggle("Instant mine", savedInstantMine, function(state)
+        Settings.write("instantMine", state)
+        logPrint("instant mine " .. (state and "on" or "off"))
+    end)
+
+    oreSection:addToggle("Collect drops", savedCollectDrops, function(state)
+        Settings.write("collectDrops", state)
+        logPrint("drop collection " .. (state and "on" or "off"))
+    end)
 
     local uiSection = main:addSection("UI")
 
