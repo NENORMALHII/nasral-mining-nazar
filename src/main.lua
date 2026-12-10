@@ -41,6 +41,12 @@ local Config = {
     mineStreakMax = 0.10,
     mineRejectGrace = 0.6,
 
+    -- Instant mine: the live server accepts `BlockMinedEvent` as soon as the
+    -- claim registered and does not enforce the advertised mine time. The claim
+    -- itself is still serialized, so poll `Dug` before completing.
+    instantMine = true,
+    instantClaimWait = 0.5,
+
     mushroomDelay = 0.35,
     mushroomIgnore = 5,
 
@@ -86,6 +92,7 @@ local Config = {
 
     lootDwell = 0.12,
     lootOwnerDelay = 0.2,
+    collectDrops = true,
     oreScanTtl = 4,
     oreScanMove = 3.5,
     slowScanWarn = 0.008,
@@ -2203,11 +2210,12 @@ function Mining.mine(character, block)
     end
 
     local waitTime = Mining.waitTime(block)
-    local preSwing = Mining.preSwingDelay()
+    local preSwing = Config.instantMine and 0 or Mining.preSwingDelay()
 
-    logPrint(("mine %s (%s) base=%.2f wait=%.2f pre=%.2f penalty=%.1f%%"):format(
+    logPrint(("mine %s (%s) %s base=%.2f wait=%.2f pre=%.2f penalty=%.1f%%"):format(
         block.Name,
         tostring(typeOf(block)),
+        Config.instantMine and "instant" or "timed",
         Mining.baseMineTime,
         waitTime,
         preSwing,
@@ -2226,13 +2234,61 @@ function Mining.mine(character, block)
 
     blockEvent:FireServer(block.Name, { dug = true })
 
-    -- Everything after BlockEvent counts against the server's mine time, so the
-    -- old post-event "swing" delay was pure dead time and is gone.
-    task.wait(waitTime)
+    if Config.instantMine then
+        -- The server only rejects a completion that arrives before the claim.
+        -- `Dug == LocalPlayer.Name` proves the claim is registered, so complete
+        -- immediately instead of waiting the advertised mine time.
+        local claimed = false
+        local deadline = os.clock() + Config.instantClaimWait
+        local me = Players.LocalPlayer.Name
 
-    if not block.Parent then
-        Mining.confirm()
-        return true
+        while os.clock() < deadline do
+            local dug = block:FindFirstChild("Dug")
+
+            if dug and dug.Value == me then
+                claimed = true
+                break
+            end
+
+            if not block.Parent then
+                break
+            end
+
+            task.wait()
+        end
+
+        if not block.Parent then
+            Mining.confirm()
+            return true
+        end
+
+        if not claimed then
+            blockEvent:FireServer(vec3ToString(position), { dug = false })
+            Mining.rejects += 1
+            Mining.punish()
+
+            logWarn(("claim not registered %s type=%s streak=%d"):format(
+                block.Name,
+                tostring(typeOf(block)),
+                Mining.rejects
+            ))
+
+            if Mining.rejects >= Config.maxRejects then
+                Mining.resetRequested = true
+                logWarn(("%d rejects in a row, requesting surface reset"):format(Mining.rejects))
+            end
+
+            return false
+        end
+    else
+        -- Everything after BlockEvent counts against the server's mine time, so
+        -- the old post-event "swing" delay was pure dead time and is gone.
+        task.wait(waitTime)
+
+        if not block.Parent then
+            Mining.confirm()
+            return true
+        end
     end
 
     minedEvent:FireServer({ blockName = vec3ToString(position) })
@@ -4785,11 +4841,14 @@ local FarmMode = Mode.new("Farm", function(self)
         return
     end
 
-    -- 1. Loot first: teleport to every own drop immediately.
-    Loot.sync()
+    -- 1. Loot first: teleport to every own drop immediately. With `Collect drops`
+    -- off the bot leaves `TargetFilter` untouched and the drops expire on their own.
+    if Config.collectDrops then
+        Loot.sync()
 
-    if Loot.count() > 0 then
-        Loot.collectAll(character)
+        if Loot.count() > 0 then
+            Loot.collectAll(character)
+        end
     end
 
     -- The watcher can take the character while the loot loop is between drops.
@@ -5518,6 +5577,16 @@ Settings.define("tweenSpeed", {
     apply = function(value) Config.tweenSpeed = value end,
 })
 
+Settings.define("instantMine", {
+    kind = "bool", default = Config.instantMine,
+    apply = function(value) Config.instantMine = value end,
+})
+
+Settings.define("collectDrops", {
+    kind = "bool", default = Config.collectDrops,
+    apply = function(value) Config.collectDrops = value end,
+})
+
 Settings.define("oreNames", {
     kind = "names", default = "all",
 })
@@ -5965,6 +6034,8 @@ function Ui.create()
     local savedEnabled = Settings.read("farmEnabled")
     local savedInstant = Settings.read("instantMove")
     local savedTween = Settings.read("tweenSpeed")
+    local savedInstantMine = Settings.read("instantMine")
+    local savedCollectDrops = Settings.read("collectDrops")
     local savedVerbose = Settings.read("verboseLogs")
     local savedRejoin = Settings.read("autoRejoin")
     local savedSellEnabled = Settings.read("sellEnabled")
@@ -6042,6 +6113,19 @@ function Ui.create()
 
     uiSection:addKeybind("Menu key", Enum.KeyCode.RightControl, function()
         window:toggle()
+    end)
+
+    -- Mining switches live on their own page: they change how every block is
+    -- broken, not which ores the farm targets.
+    local miningPage = window:addPage("Mining")
+    local miningSection = miningPage:addSection("Mining")
+
+    miningSection:addToggle("Instant mine", savedInstantMine, function(state)
+        Settings.write("instantMine", state)
+    end)
+
+    miningSection:addToggle("Collect drops", savedCollectDrops, function(state)
+        Settings.write("collectDrops", state)
     end)
 
     local sellPage = window:addPage("Auto sell")

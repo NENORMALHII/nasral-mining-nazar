@@ -34,6 +34,10 @@ Server side is not in the place dump, so server checks below are inferred.
 - `Dug` acts as a soft lock: set by the server on `dug = true`, released on `dug = false`
   or completion. Test scripts should skip blocks claimed by other players.
 - Mine time must elapse before `BlockMinedEvent`, otherwise the server may drop the request.
+  **This is not what the live server does (verified 2026-12-10):** as soon as `Dug`
+  flips to the local player (about 0.09–0.11 s after the claim) `BlockMinedEvent`
+  is accepted and the block breaks with its loot, so the advertised `mineTime` can
+  be skipped entirely. The only real requirement is the claim ordering.
 - Teleporting into solid rock can eject the character. `PivotTo` is safe; `LinearVelocity`
   with `PlatformStand` makes the character tumble.
 
