@@ -30,9 +30,10 @@ removed.
 `Multi.mine` therefore mines one block at a time through the same
 `Mining.breakBlock` helper as the normal path:
 
-1. `BlockEvent(block.Name, { dug = true })`.
-2. Poll `Dug` until it equals `LocalPlayer.Name` (instant mode) or wait
-   `mineTime` (timed mode).
+1. `BlockEvent(block.Name, { dug = true })` — sent in both modes; it is the claim.
+2. Instant mode polls `Dug` until it equals `LocalPlayer.Name`; timed mode waits
+   `mineTime` and then verifies `Dug` is still ours. A block that never
+   registered as ours is reported as `"claim"`, not completed.
 3. `BlockMinedEvent({ blockName = "x,y,z" })`.
 4. Poll removal for up to `mineRejectGrace = 0.6` s.
 

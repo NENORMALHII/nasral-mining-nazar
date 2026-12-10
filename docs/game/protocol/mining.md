@@ -150,8 +150,9 @@ so teleporting to the block centre was unnecessary and caused `BlockMinedEvent` 
   - node = a cell the bot stands in;
   - edge = one of the 6 neighbours. An empty cell above (own shaft) costs
     `planHop + planUpCost`; a solid block costs `Mining.mineTime(block) + planHop`.
-    Anything not `Mining.valid` is impassable, and so is an empty cell
-    reached sideways or downwards (that would be a fall);
+    Anything `Mining.why` rejects is impassable (bedrock, blocked type, foreign
+    `Dug`, and the short cooldown a refused claim/completion puts on the block),
+    and so is an empty cell reached sideways or downwards (that would be a fall);
   - goal = a cell with `Config.planClearance = 3` diggable blocks in a row below it, so the
     bot does not stop on a column it cannot continue;
   - Dijkstra (binary heap) with early exit inside a `planRadius = 7` cell box,
@@ -165,7 +166,9 @@ so teleporting to the block centre was unnecessary and caused `BlockMinedEvent` 
   down a one-cell shaft — the climb is used only as launch height for the next dig in the
   same tick.
 - Preventive trigger: even when the floor is diggable, Farm plans a route as soon as the next
-  `planClearance` blocks under the column are not all diggable (`Plan.clear`).
+  `planClearance` blocks under the column are not all diggable (`Plan.clear`). "Diggable"
+  here is `Mining.why(block) == nil`, so a route is never planned through a block that is
+  still on a claim/reject cooldown.
 - Goal validity: the path mines its own cells, so a goal that sits directly on top of the
   route would lose its floor. Such a goal is rejected (the ancestor chain is compared with
   `goal + (0, 1, 0)`), which is why the planner digs sideways instead of mining a staircase
@@ -296,6 +299,7 @@ Why rejections happen and how the algorithm addresses them:
 | Cause | Fix |
 |---|---|
 | `BlockMinedEvent` too early after `BlockEvent` | `waitTime = mineTime * (1 + penalty) + safety + jitter` exceeds server-expected time by at least one frame |
+| Claim never sent | `BlockEvent` is fired in both modes; the timed path checks `Dug == LocalPlayer.Name` after `waitTime` and returns `"claim"` instead of completing a block it does not own |
 | Network lag spikes | capped ping cushion (`min(ping * 0.1, 0.02)`) plus the proportional `penalty` |
 | Predictable timing | `jitter` adds 5–15 ms; no pre-swing delay (the official client has none either) |
 | Wrong margin for the actual server | `Mining.penalty` is `min(10%, 2% * 1.5 ^ (streak - 1))` of the block's own mine time: a few frames after the first reject, never a fixed second-sized buffer |
@@ -303,9 +307,15 @@ Why rejections happen and how the algorithm addresses them:
 | Stale `ToolSpeedModifier` | Re-read from player attributes every mine |
 | Cancel sent too late | `mineRejectGrace = 0.6` s, removal polled once per frame |
 
-The client fires `BlockEvent`, waits `waitTime`, then fires `BlockMinedEvent`.
-Server validates that elapsed time >= expected `mineTime` (with its own tolerance).
-If the bot finishes too early, the server rejects with "server rejected".
+The client fires `BlockEvent` **first**, waits `waitTime`, then fires `BlockMinedEvent`.
+The claim is what registers the player as the miner of that block; a completion without a
+claim is refused no matter how long the bot waited. Both modes therefore send the claim:
+`Instant mine` only skips the wait and polls `Dug` instead.
+
+If the claim is missing for every block (as happened when the claim lived only in the
+instant branch), the bot sees a reject on every swing: 5 rejects → surface reset → the same
+blocks again, i.e. an endless reset loop that looks like "only Dirt can be mined". The
+reject streak is a symptom, not the cause.
 
 Rejection streak: `Mining.rejects` counts consecutive `server rejected` results and is
 zeroed by any successful break, which also zeroes `Mining.penalty`. The log line

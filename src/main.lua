@@ -2274,12 +2274,15 @@ function Mining.breakBlock(block, waitTime)
 
     local name = vec3ToString(position)
 
+    -- The claim is what registers us as the miner of this block; without it the
+    -- server refuses every completion. It has to be sent in both modes: the
+    -- timed path only changes how long we wait before completing.
+    blockEvent:FireServer(block.Name, { dug = true })
+
     if Config.instantMine then
         -- The server only rejects a completion that arrives before the claim.
         -- `Dug == LocalPlayer.Name` proves the claim is registered, so complete
         -- immediately instead of waiting the advertised mine time.
-        blockEvent:FireServer(block.Name, { dug = true })
-
         local claimed = false
         local deadline = os.clock() + Config.instantClaimWait
         local me = Players.LocalPlayer.Name
@@ -2314,6 +2317,15 @@ function Mining.breakBlock(block, waitTime)
 
         if not block.Parent then
             return true
+        end
+
+        -- Same pre-flight as the instant path, just after the advertised mine
+        -- time: a claim that never registered cannot be completed, and a
+        -- foreign `Dug` means another miner got the block first.
+        local dug = block:FindFirstChild("Dug")
+
+        if not dug or dug.Value ~= Players.LocalPlayer.Name then
+            return false, "claim"
         end
     end
 
@@ -4467,13 +4479,15 @@ local function heapPop(heap)
     return first
 end
 
--- Cheapest test first: the parent check, then the attribute checks.
+-- Cheapest test first: the parent check, then the attribute checks. `Mining.why`
+-- also covers the per-block cooldowns, so a route is never planned through a
+-- block the server just refused (that used to spin: plan -> skip -> plan again).
 local function diggable(block)
     if not block or not block.Parent then
         return false
     end
 
-    return Mining.valid(block) == nil
+    return Mining.why(block) == nil
 end
 
 -- The column below `cell` must allow a few clean down-digs. An empty cell is
