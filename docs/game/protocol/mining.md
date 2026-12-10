@@ -33,12 +33,47 @@ Server side is not in the place dump, so server checks below are inferred.
   re-checks distance on `BlockMinedEvent`.
 - `Dug` acts as a soft lock: set by the server on `dug = true`, released on `dug = false`
   or completion. Test scripts should skip blocks claimed by other players.
-- The advertised `mineTime` does not have to elapse before `BlockMinedEvent`
-  (verified 2026-12-10): as soon as `Dug` flips to the local player (about
-  0.09–0.11 s after the claim) the break is accepted and the block drops its
-  loot, so the whole wait can be skipped. The only real requirement is the claim
-  ordering, and one outstanding claim per player: a second `dug = true` before
-  the first completes is ignored.
+- The advertised `mineTime` is credited by the server on its own schedule, so a
+  completion fired immediately after the claim registers is sometimes refused.
+  Measured 2026-12-10 on Copper Ore: a completion at ~0.10 s after the claim is
+  refused (`Dug` stays ours, block stays, no loot), while the same completion
+  repeated at ~0.22–0.33 s removes the block and drops loot. Dirt and Coal
+  usually land on the first attempt at ~0.08–0.10 s. `Mining.breakBlock`
+  therefore repeats `BlockMinedEvent` in place (up to `completeAttempts = 4`
+  polls of `completePoll = 0.12` s) while the claim is still ours, instead of
+  pacing every block on the full `mineTime`.
+- The server **does** enforce the equipped pickaxe, and this is the real
+  "only Dirt can be mined" cause. With no tool equipped, a Dirt completion is
+  accepted while Coal and Copper Ore completions are refused: the claim still
+  registers (`Dug = player`), `dug = false` releases it, and the block stays.
+  Holding an Axe (a non-pickaxe) behaves like no tool. With `Pick`
+  (Mithril Pickaxe) equipped the same blocks break once the server has credited
+  the block's mine time (~0.2 s for Copper Ore). Measured in world 0, 8–15 studs
+  away, character standing:
+
+  | Block | No tool / Axe | `Pick` equipped |
+  |---|---|---|
+  | Dirt | breaks | breaks |
+  | Coal | claim registers, completion refused | breaks |
+  | Copper Ore | claim registers, completion refused | breaks |
+
+  The client cannot always tell: an equip can desync (respawn, teleport, the
+  game unequipping a tool), so the bot re-checks `Character.equippedPickaxe`
+  right before the completion and force-cycles the tool once when it is missing.
+  A claim the server ignores (`Dug` never flips) gets a paced retry after
+  `claimRetryDelay = 0.35` s: the tool is the only client-side state that can
+  make the server drop a claim, but most misses are just the server's copy of
+  the position being one packet behind. Before the retry existed this cost 6
+  lives of a 15 s cooldown on Copper Ore in one 45 s run.
+  `"tool"` is a client-side reason like `"remotes"`: it is not counted as a
+  server reject and does not put the block on cooldown.
+- Claims are gated by world: `BlockMinedEvent` is refused when
+  `block:GetAttribute("WorldId")` differs from the player's `WorldId`. Tested on
+  a Sanctite block of world 1 while the player was in world 0: the claim
+  registered (`Dug = player`) but the completion was always refused, even 2 s
+  later and from 10 studs away. Writing `LocalPlayer:SetAttribute("WorldId", 1)`
+  locally does not help (the next claim did not even register), so the check is
+  server-side. `Mining.why` reports `"world"` for such blocks.
 - Teleporting into solid rock can eject the character. `PivotTo` is safe; `LinearVelocity`
   with `PlatformStand` makes the character tumble.
 
@@ -168,7 +203,10 @@ so teleporting to the block centre was unnecessary and caused `BlockMinedEvent` 
 - Preventive trigger: even when the floor is diggable, Farm plans a route as soon as the next
   `planClearance` blocks under the column are not all diggable (`Plan.clear`). "Diggable"
   here is `Mining.why(block) == nil`, so a route is never planned through a block that is
-  still on a claim/reject cooldown.
+  still on a claim/reject cooldown. When the floor itself is only cooling down, the farm
+  waits out `Mining.blockedFor(below)` (up to 1 s per tick) instead of planning: every route
+  starts in the player's cell, so the planner had no route, requested a surface reset and
+  returned to the same cooled floor — a livelock that looked like "only Dirt can be mined".
 - Goal validity: the path mines its own cells, so a goal that sits directly on top of the
   route would lose its floor. Such a goal is rejected (the ancestor chain is compared with
   `goal + (0, 1, 0)`), which is why the planner digs sideways instead of mining a staircase
@@ -298,24 +336,61 @@ Why rejections happen and how the algorithm addresses them:
 
 | Cause | Fix |
 |---|---|
-| `BlockMinedEvent` too early after `BlockEvent` | `waitTime = mineTime * (1 + penalty) + safety + jitter` exceeds server-expected time by at least one frame |
-| Claim never sent | `BlockEvent` is fired in both modes; the timed path checks `Dug == LocalPlayer.Name` after `waitTime` and returns `"claim"` instead of completing a block it does not own |
-| Network lag spikes | capped ping cushion (`min(ping * 0.1, 0.02)`) plus the proportional `penalty` |
+| No pickaxe (or a non-pickaxe tool) equipped | `Character.equippedPickaxe` is re-checked immediately before the completion; on failure the tool is force-cycled and the claim+completion is retried once, and `"tool"` is reported without a cooldown or penalty |
+| Claim sent in the same tick as the previous completion | The server ignores it (measured: a Copper claim right after a Dirt completion never flipped `Dug`; the same claim 0.3 s later flipped in 0.11 s). `Mining.breakBlock` paces every claim at least `claimGap = 0.2` s after the last successful break |
+| Claim or completion refused for any other reason | A refused claim gets one retry after `claimRetryDelay = 0.35` s; only then `"claim"` gets the 15 s cooldown. A completion that survived the in-place repetitions gets `"reject"` and the 3 s cooldown |
+| `BlockMinedEvent` too early after `BlockEvent` | The server is still crediting the block's mine time (Copper needs ~0.2 s from the claim, Dirt/Coal usually pass at ~0.1 s). The completion is repeated in place up to `completeAttempts = 4` × `completePoll = 0.12` s while `Dug` is still ours; the claim is not re-sent |
+| Claim never sent | `BlockEvent` is fired in both modes; the path checks `Dug == LocalPlayer.Name` and retries once before returning `"claim"` instead of completing a block it does not own |
+| Network lag spikes | capped ping cushion (`min(ping * 0.1, 0.02)`) plus the proportional `penalty` in the timed path |
 | Predictable timing | `jitter` adds 5–15 ms; no pre-swing delay (the official client has none either) |
 | Wrong margin for the actual server | `Mining.penalty` is `min(10%, 2% * 1.5 ^ (streak - 1))` of the block's own mine time: a few frames after the first reject, never a fixed second-sized buffer |
 | Stale `BaseMineTime` from table | Server value waits on equip, takes priority over table |
 | Stale `ToolSpeedModifier` | Re-read from player attributes every mine |
-| Cancel sent too late | `mineRejectGrace = 0.6` s, removal polled once per frame |
+| Cancel sent too late | The completion is repeated for at most `completeAttempts × completePoll ≈ 0.5` s, then the block is cooled |
 
-The client fires `BlockEvent` **first**, waits `waitTime`, then fires `BlockMinedEvent`.
-The claim is what registers the player as the miner of that block; a completion without a
-claim is refused no matter how long the bot waited. Both modes therefore send the claim:
-`Instant mine` only skips the wait and polls `Dug` instead.
+The client fires `BlockEvent` **first**, waits for `Dug` to flip, then fires
+`BlockMinedEvent`. The claim is what registers the player as the miner of that block; a
+completion without a claim is refused. Both modes send the claim, and claims are paced by
+`claimGap`:
 
-If the claim is missing for every block (as happened when the claim lived only in the
-instant branch), the bot sees a reject on every swing: 5 rejects → surface reset → the same
-blocks again, i.e. an endless reset loop that looks like "only Dirt can be mined". The
-reject streak is a symptom, not the cause.
+```lua
+-- at least claimGap (0.2 s) after the previous successful break
+blockEvent:FireServer(block.Name, { dug = true })   -- claim, both modes
+-- poll Dug == LocalPlayer.Name (instant) or task.wait(waitTime) (timed)
+if not Character.equippedPickaxe(character) then     -- or: completion is refused
+    Mining.prepare(character, true)                   -- for every ore, Dirt passes
+end
+-- the first completion is often refused for ores; repeat it while Dug is ours
+for _ = 1, Config.completeAttempts do
+    minedEvent:FireServer({ blockName = name })      -- completion
+    -- poll removal for completePoll (0.12 s); break when the block is gone
+end
+```
+
+A claim fired in the same tick as the previous block's completion is dropped by the
+server: the block's `Dug` never flips and nothing can be completed. The same claim sent
+0.3 s later flips in ~0.11 s. This is why `Mining.breakBlock` waits out `Config.claimGap`
+before every claim, and why a refused claim gets one retry after `claimRetryDelay = 0.35` s
+instead of a cooldown.
+
+A completion is a different story: the claim always registers, but the server only
+accepts the completion once it has credited the block's own mine time. Copper Ore needs
+~0.2 s from the claim; Dirt and Coal usually pass at ~0.1 s. Repeating the completion
+(without re-claiming, because `Dug` is still ours) is what makes it reliable.
+
+The forced pickaxe cycle is safe: on `Humanoid:UnequipTools` the game moves `Pick` to the
+backpack and **auto-equips the same instance back after ~0.17 s**. Waiting in the cycle is
+therefore harmless; the cycle is only used when the equipment is actually missing.
+
+Two separate failures looked like "only Dirt can be mined":
+
+1. The claim lived only in the instant branch (commit `4a4e573`), so timed mode completed
+   blocks it had never claimed: every swing was refused, 5 rejects → surface reset → the
+   same blocks again.
+2. A pickaxe missing on the server side. Dirt breaks with bare hands, so the bot looked
+   fine while every Coal/Copper/Hellstone claim and completion was refused. The claim was
+   sent and registered, so it did not look like a claim failure either.
+   `Character.equippedPickaxe` plus the force-cycle retry in `Mining.mine` is the fix.
 
 Rejection streak: `Mining.rejects` counts consecutive `server rejected` results and is
 zeroed by any successful break, which also zeroes `Mining.penalty`. The log line

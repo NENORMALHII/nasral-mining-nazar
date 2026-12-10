@@ -62,9 +62,18 @@ legacy/                   old scripts kept for reference
 - Cancel: `BlockEvent:FireServer("x,y,z", { dug = false })`.
 - `UpdatePickaxe` is server→client only. It carries `BaseMineTime`. Never call `FireServer` on it.
 - Mine time: `BaseMineTime * (100 - ToolSpeedModifier) / 100 * Resource.MineTimeModifier + ping margin`.
-  The server does not enforce it: complete right after the claim flips `Dug` to the local
-  player (verified live 2026-12-10). Loot spawns in `TargetFilter` and must be touched, so
-  `Collect drops` is a separate switch.
+  The server credits it itself, so a completion fired right after the claim flips `Dug` is
+  often refused: repeat `BlockMinedEvent` in place (claim stays ours) up to
+  `completeAttempts = 4` × `completePoll = 0.12` s. Copper Ore lands at ~0.2 s from the
+  claim, Dirt/Coal usually on the first attempt (verified live 2026-12-10). Loot spawns in
+  `TargetFilter` and must be touched, so `Collect drops` is a separate switch.
+- The server **does** require an equipped pickaxe: without one Dirt still breaks but every
+  ore completion is refused (`"tool"`). Re-check `Character.equippedPickaxe` right
+  before the completion; the game auto-re-equips `Pick` ~0.17 s after an unequip.
+- Claims are paced: a claim fired in the same tick as the previous completion is ignored by
+  the server, so `Mining.breakBlock` waits `claimGap = 0.2` s after the last break, and a
+  refused claim gets one retry after `claimRetryDelay = 0.35` s before the 15 s cooldown.
+  A completion that survives all in-place repetitions costs a 3 s cooldown.
 - Client-side checks: block belongs to `Workspace.Mine`, within range, has `MinePosition`, `Type` not in `Oil/Lava/Grass/Void`, not Bedrock, same world attribute, `Dug` free or ours.
 - Liquid hack: `Mining.clearLiquid` checks all 6 neighbours for `Oil`/`Lava` and `:Destroy()`s the first liquid block locally; the bot then teleports to that liquid cell centre (`Movement.jump` + `Blocks.standPoint(cell)`) and mines the target normally. Nothing else is done. No spill check is sent, since the rule lives only in `StartMining`; `:Destroy()` is client-side only and the server keeps its copy.
 - Movement: mine without moving. Only blocks within `MaxDistance - 4` are targeted; dig straight down otherwise; if the down block fails `Mining.why` (blocked type, foreign `Dug`, Bedrock), jump one column sideways instead of idling. Loot teleports use `Movement.jump` and set `Movement.lastMoveAt`; a `moveCooldown` blocks the next `BlockEvent`. `Movement.settle` is only for tween moves. `LinearVelocity`/`AlignPosition` with `PlatformStand` cause tumbling.

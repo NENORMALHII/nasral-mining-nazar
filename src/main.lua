@@ -39,11 +39,22 @@ local Config = {
     mineStreakFirst = 0.02,
     mineStreakGrowth = 1.5,
     mineStreakMax = 0.10,
-    mineRejectGrace = 0.6,
+    -- A refused completion is retried in place: the claim is still ours, so the
+    -- only thing to repeat is `BlockMinedEvent`. Measured on Copper Ore, the
+    -- first completion (~0.10 s after the claim) is refused and the block is
+    -- removed on attempt 2 (~0.33 s after the claim); four 0.12 s polls cover
+    -- that without cooling the block or re-claiming it.
+    completeAttempts = 4,
+    completePoll = 0.12,
 
-    -- Instant mine: the live server accepts `BlockMinedEvent` as soon as the
-    -- claim registered and does not enforce the advertised mine time. The claim
-    -- itself is still serialized, so poll `Dug` before completing.
+    -- Instant mine: fire the completion as soon as the claim registers, i.e. as
+    -- soon as `Dug` flips to the local player, instead of waiting out the
+    -- advertised mine time. The server still credits that time itself, so an
+    -- early completion is sometimes refused and `Mining.breakBlock` repeats it
+    -- until accepted. The other server gate is the equipped pickaxe: with no
+    -- tool Dirt still breaks while every ore claim and completion is refused —
+    -- the exact "only Dirt can be mined" symptom. `Mining.mine` re-checks it and
+    -- forces a tool cycle when it is missing.
     instantMine = true,
     instantClaimWait = 0.5,
     -- A claim the server never registers is usually a race with another miner,
@@ -51,6 +62,19 @@ local Config = {
     -- forever and hammering the surface reset.
     claimCooldown = 15,
     rejectCooldown = 3,
+    -- A claim sent in the same tick as the previous block's completion is
+    -- ignored by the server (measured: a Copper claim right after a Dirt
+    -- completion never flips `Dug`, the same claim 0.3 s later flips in
+    -- 0.11 s). This is the minimum gap between a completion and the next claim.
+    claimGap = 0.2,
+    -- One delayed retry of a refused claim before the block is cooled: most
+    -- refusals are the server's copy of the player position/lock state still
+    -- being one packet behind, not a property of the block.
+    claimRetryDelay = 0.35,
+    -- Longest floor cooldown the farm waits out in place. A claim taken by
+    -- another miner is `claimCooldown` long, and standing still for 15 s is
+    -- worse than planning around it; a `rejectCooldown` is short enough to wait.
+    floorCooldownWait = 3,
 
     mushroomDelay = 0.35,
     mushroomIgnore = 5,
@@ -661,6 +685,52 @@ local function logWarn(...)
 end
 
 ---------------------------------------------------------------------------
+-- Single instance
+---------------------------------------------------------------------------
+--
+-- An executor keeps an injected script alive when the same file is executed
+-- again, so a reload leaves the previous farm running. Two farms claim blocks
+-- for the same player, but the server allows one outstanding claim per player:
+-- the second claim replaces the first, so every pair turns into a refused
+-- completion. From the outside that is random "server rejected" lines on Coal
+-- and Copper while Dirt (the bulk of the world) still goes through — it looked
+-- like a per-block-type bug. Each instance publishes a token in `getgenv`; a
+-- new instance stops the previous one and removes its window.
+local Session = { stopped = false, gui = nil }
+
+do
+    -- `getgenv` is executor-specific and may be missing; calling `pcall` with a
+    -- nil function would raise instead of returning.
+    local shared = _G
+
+    if type(getgenv) == "function" then
+        local ok, env = pcall(getgenv)
+
+        if ok and type(env) == "table" then
+            shared = env
+        end
+    end
+
+    local previous = shared.NM2Session
+
+    if previous and previous ~= Session then
+        previous.stopped = true
+
+        if previous.gui then
+            pcall(function()
+                previous.gui:Destroy()
+            end)
+        end
+
+        -- Only observable before the new UI is built; the status line below is
+        -- what a user reloading the script actually sees.
+        print("[main] previous instance stopped")
+    end
+
+    shared.NM2Session = Session
+end
+
+---------------------------------------------------------------------------
 -- Log view state
 ---------------------------------------------------------------------------
 --
@@ -710,7 +780,7 @@ function Scheduler.start()
     Scheduler.started = true
 
     task.spawn(function()
-        while true do
+        while not Session.stopped do
             local now = os.clock()
 
             for _, job in ipairs(Scheduler.jobs) do
@@ -875,7 +945,7 @@ function Mode:start()
     local token = self.token
 
     task.spawn(function()
-        while self.enabled and self.token == token do
+        while self.enabled and self.token == token and not Session.stopped do
             local started = os.clock()
             local ok, err = pcall(self.step, self)
             if not ok then
@@ -891,6 +961,12 @@ function Mode:start()
             else
                 task.wait()
             end
+        end
+
+        -- A newer instance took over. Clear the flag so this dead instance does
+        -- not report itself as running if its UI is still reachable.
+        if Session.stopped then
+            self.enabled = false
         end
     end)
 end
@@ -951,9 +1027,26 @@ function Character.get()
     return character
 end
 
-function Character.getPickaxe(character)
+-- The tool the character actually holds, but only when it is a pickaxe. The
+-- server refuses every ore completion without one while Dirt keeps breaking,
+-- so a missing pickaxe looks exactly like "only Dirt can be mined".
+function Character.equippedPickaxe(character)
+    if not character then
+        return nil
+    end
+
     local equipped = character:FindFirstChildWhichIsA("Tool")
+
     if equipped and isPickaxe(equipped) then
+        return equipped
+    end
+
+    return nil
+end
+
+function Character.getPickaxe(character)
+    local equipped = Character.equippedPickaxe(character)
+    if equipped then
         return equipped
     end
 
@@ -1928,12 +2021,15 @@ function Mining.bind(pickaxe)
     end)
 end
 
-function Mining.prepare(character)
+-- `force` repeats the unequip/equip cycle even when the pickaxe looks equipped
+-- locally. The client can show a tool the server no longer has, and every ore
+-- completion is then refused while Dirt keeps breaking.
+function Mining.prepare(character, force)
     -- Fast path: the same pickaxe is already equipped and rebound. Avoids the
     -- backpack scan, humanoid lookup and signature check on every block.
     local equipped = character:FindFirstChildWhichIsA("Tool")
 
-    if equipped and equipped == Mining.pickaxe and Mining.rebound and equipped.Parent == character then
+    if not force and equipped and equipped == Mining.pickaxe and Mining.rebound and equipped.Parent == character then
         return equipped
     end
 
@@ -1983,7 +2079,7 @@ function Mining.prepare(character)
     if pickaxe.Parent ~= character then
         humanoid:EquipTool(pickaxe)
         task.wait(0.1)
-    elseif not Mining.rebound then
+    elseif force or not Mining.rebound then
         humanoid:UnequipTools()
         task.wait(0.05)
         humanoid:EquipTool(pickaxe)
@@ -2081,6 +2177,9 @@ end
 function Mining.confirm()
     Mining.rejects = 0
     Mining.penalty = 0
+    -- `breakBlock` paces the next claim from this moment: a claim fired in the
+    -- same tick as the previous completion is ignored by the server.
+    Mining.lastDoneAt = os.clock()
 end
 
 -- Server rejected the break (block still there after BlockMinedEvent). Scale
@@ -2134,6 +2233,18 @@ end
 -- player claims the block, so a short per-block cache removes the repeated
 -- attribute reads.
 local whyCache = setmetatable({}, { __mode = "k" })
+
+-- Seconds left on the claim/reject cooldown of a refused block (0 when it is
+-- not cooled). The farm waits a cooled floor out instead of planning a route.
+function Mining.blockedFor(block)
+    local entry = Mining.blocked[block.Name]
+
+    if not entry then
+        return 0
+    end
+
+    return math.max(entry.expires - os.clock(), 0)
+end
 
 function Mining.why(block)
     local cached = whyCache[block]
@@ -2220,10 +2331,15 @@ end
 -- for a claim the server never registered, and the surface reset once the same
 -- failure repeats `maxRejects` times.
 function Mining.rejectBlock(block, kind, waitTime)
-    -- Missing remotes are a client-side problem, not a server refusal: do not
-    -- grow the reject streak or hide the block for it.
+    -- Missing remotes and a missing pickaxe are client-side problems, not a
+    -- server refusal: do not grow the reject streak or hide the block for them.
     if kind == "remotes" then
         logWarn("remotes not found")
+        return
+    end
+
+    if kind == "tool" then
+        logWarn(("no pickaxe equipped, %s not completed"):format(block.Name))
         return
     end
 
@@ -2265,6 +2381,14 @@ end
 --   "reject" - the claim registered but the completion was refused
 --   "remotes" - the mining remotes are missing
 function Mining.breakBlock(block, waitTime)
+    -- The server ignores a claim sent too soon after the previous completion;
+    -- pacing them is what keeps them registering (see `Config.claimGap`).
+    local gap = (Mining.lastDoneAt or 0) + Config.claimGap - os.clock()
+
+    if gap > 0 then
+        task.wait(gap)
+    end
+
     local position = block:GetAttribute(Game.attrMinePosition)
     local blockEvent, minedEvent = Mining.remotes()
 
@@ -2280,9 +2404,11 @@ function Mining.breakBlock(block, waitTime)
     blockEvent:FireServer(block.Name, { dug = true })
 
     if Config.instantMine then
-        -- The server only rejects a completion that arrives before the claim.
-        -- `Dug == LocalPlayer.Name` proves the claim is registered, so complete
-        -- immediately instead of waiting the advertised mine time.
+        -- The only thing between the claim and the completion is the claim
+        -- registration itself: `Dug == LocalPlayer.Name`. The server credits
+        -- the block's mine time on its own schedule, so the completion below
+        -- may be refused once or twice; that retry loop is cheaper than
+        -- waiting out every block up front.
         local claimed = false
         local deadline = os.clock() + Config.instantClaimWait
         local me = Players.LocalPlayer.Name
@@ -2329,17 +2455,53 @@ function Mining.breakBlock(block, waitTime)
         end
     end
 
-    minedEvent:FireServer({ blockName = name })
+    -- The completion is refused when the server does not see a pickaxe
+    -- equipped: Dirt still breaks, every ore (Coal, Copper Ore, Hellstone) is
+    -- refused. The client can hold a tool the server already dropped (respawn,
+    -- teleport, another system unequipping it), so re-check as close to the
+    -- completion as possible instead of burning the claim.
+    local character = Players.LocalPlayer.Character
 
-    -- Frame granularity instead of a fixed 0.05 s poll: the removal is the only
-    -- thing the next `BlockEvent` waits for, so a 3-frame poll added up to
-    -- ~50 ms per block.
-    local deadline = os.clock() + Config.mineRejectGrace
-    while block.Parent and os.clock() < deadline do
-        task.wait()
+    if character and not Character.equippedPickaxe(character) then
+        Mining.prepare(character, true)
+
+        if not Character.equippedPickaxe(character) then
+            blockEvent:FireServer(name, { dug = false })
+            return false, "tool"
+        end
     end
 
-    if block.Parent then
+    -- The server credits the block's mine time on its own schedule, so a
+    -- completion sent right after the claim can be refused even though `Dug`
+    -- is already ours. The claim is still held, so repeating the completion is
+    -- enough: no re-claim, no cooldown. A normal accepted removal lands in
+    -- ~0.10 s, which is why the poll between attempts is short.
+    local removed = false
+
+    for _ = 1, Config.completeAttempts do
+        minedEvent:FireServer({ blockName = name })
+
+        local deadline = os.clock() + Config.completePoll
+
+        while block.Parent and os.clock() < deadline do
+            task.wait()
+        end
+
+        if not block.Parent then
+            removed = true
+            break
+        end
+
+        -- Someone else got the block (or the server released our claim): a
+        -- repeated completion cannot help any more.
+        local dug = block:FindFirstChild("Dug")
+
+        if not dug or dug.Value ~= Players.LocalPlayer.Name then
+            break
+        end
+    end
+
+    if not removed then
         blockEvent:FireServer(name, { dug = false })
         return false, "reject"
     end
@@ -2376,13 +2538,15 @@ function Mining.mine(character, block)
 
     local waitTime = Mining.waitTime(block)
     local preSwing = Config.instantMine and 0 or Mining.preSwingDelay()
+    local pickaxe = Character.equippedPickaxe(character)
 
-    logPrint(("mine %s (%s) %s base=%.2f wait=%.2f pre=%.2f penalty=%.1f%%"):format(
+    logPrint(("mine %s (%s) %s base=%.2f wait=%.2f tool=%s pre=%.2f penalty=%.1f%%"):format(
         block.Name,
         tostring(typeOf(block)),
         Config.instantMine and "instant" or "timed",
         Mining.baseMineTime,
         waitTime,
+        pickaxe and "yes" or "none",
         preSwing,
         Mining.penalty * 100
     ))
@@ -2399,13 +2563,40 @@ function Mining.mine(character, block)
 
     local ok, kind = Mining.breakBlock(block, waitTime)
 
+    -- One retry before the block is charged a cooldown. `breakBlock` already
+    -- repeats the completion in place, so a `"reject"` here means the server
+    -- kept refusing for longer than that loop; a `"claim"` means it never took
+    -- the claim. Either way the pair is worth one paced retry, and a missing
+    -- pickaxe has to be fixed with a real unequip/equip cycle.
+    if not ok and kind ~= "remotes" then
+        if not block.Parent then
+            Mining.confirm()
+            return true
+        end
+
+        -- Most refusals are the server's copy of our position or claim lock
+        -- still being one packet behind, not a broken block: the same pair
+        -- registers after ~0.3 s. Only a pickaxe that is actually missing needs
+        -- a real tool cycle here; forcing the cycle otherwise costs 0.15 s and
+        -- buys nothing.
+        if not Character.equippedPickaxe(character) then
+            Mining.prepare(character, true)
+        else
+            task.wait(Config.claimRetryDelay)
+        end
+
+        if block.Parent and Mining.inRange(character, block) then
+            ok, kind = Mining.breakBlock(block, waitTime)
+        end
+    end
+
     if ok then
         Mining.confirm()
         return true
     end
 
     Mining.rejectBlock(block, kind, waitTime)
-    return false
+    return false, kind
 end
 
 ---------------------------------------------------------------------------
@@ -4356,7 +4547,11 @@ function Multi.mine(character, center)
                 refused += 1
                 lastKind = kind or "reject"
 
-                if kind == "claim" then
+                if kind == "tool" then
+                    -- No pickaxe at all: every remaining completion would be
+                    -- refused too, and the block is not at fault.
+                    break
+                elseif kind == "claim" then
                     Mining.coolClaim(block)
                 else
                     Mining.coolBlock(block, Config.rejectCooldown, "reject")
@@ -4795,17 +4990,17 @@ local function mineTarget(character, block, useMulti)
 
     Movement.hold(character)
 
-    local ok, result
+    local ok, result, kind
 
     if useMulti and Multi.enabled then
         ok, result = pcall(Multi.mine, character, block)
     else
-        ok, result = pcall(Mining.mine, character, block)
+        ok, result, kind = pcall(Mining.mine, character, block)
     end
 
     Movement.releaseHold()
 
-    return ok and result == true
+    return ok and result == true, kind
 end
 
 -- Same answer as `FindFirstChildWhichIsA("BasePart") == nil`, but O(1): the
@@ -4963,11 +5158,14 @@ local FarmMode = Mode.new("Farm", function(self)
                 local below = Blocks.below(root.Position)
 
                 if below then
-                    if mineTarget(character, below) then
+                    local mined, kind = mineTarget(character, below)
+
+                    if mined then
                         Movement.waitLanded(character)
-                    else
+                    elseif kind ~= "tool" then
                         Ores.ignore(below)
                     end
+
                     return
                 end
 
@@ -4997,6 +5195,23 @@ local FarmMode = Mode.new("Farm", function(self)
     local needPlan = Plan.current ~= nil
 
     if not needPlan and mineModel then
+        if belowReason == "claim" or belowReason == "reject" then
+            -- The floor is only cooling down after a refused claim/completion.
+            -- Planning around it is pointless: the planner starts in this cell
+            -- and every first edge goes through that same block, so it found no
+            -- route, requested a surface reset and came back to the same cooled
+            -- floor — a livelock that looked like "only Dirt can be mined".
+            -- Only short cooldowns are worth waiting out in place; a 15 s claim
+            -- cooldown means another miner holds the block, so plan around it.
+            local left = Mining.blockedFor(below)
+
+            if left <= Config.floorCooldownWait then
+                logWarn(("floor on %s cooldown, waiting %.1fs"):format(belowReason, left))
+                task.wait(math.clamp(left, 0.2, 1))
+                return
+            end
+        end
+
         if belowReason ~= nil or not columnClear(mineModel, cell) then
             needPlan = true
 
@@ -5028,9 +5243,14 @@ local FarmMode = Mode.new("Farm", function(self)
     local ore = Ores.nearest(root.Position, Mining.reach())
 
     if ore then
-        if not mineTarget(character, ore, true) then
+        local mined, kind = mineTarget(character, ore, true)
+
+        -- A missing pickaxe is not the block's fault: keeping it out of the
+        -- ignore list lets the bot mine it as soon as a tool is equipped.
+        if not mined and kind ~= "tool" then
             Ores.ignore(ore)
         end
+
         return
     end
 
@@ -5180,7 +5400,7 @@ function Rejoin.leave(reason)
     task.spawn(function()
         -- Same loop as the classic snippet: keep asking for a teleport until the
         -- client unloads the place.
-        while Rejoin.enabled do
+        while Rejoin.enabled and not Session.stopped do
             Rejoin.teleport()
             task.wait(Config.rejoinDelay)
         end
@@ -5563,7 +5783,7 @@ function AntiAfk.bind()
     end)
 
     task.spawn(function()
-        while true do
+        while not Session.stopped do
             task.wait(Config.antiAfkInterval)
 
             if AntiAfk.enabled then
@@ -6066,6 +6286,10 @@ end
 function Ui.create()
     local library = Ui.load()
     local window = library.new("nazar mining 2")
+
+    -- Published for the next execution of the file: it destroys this window so
+    -- reloading never leaves two titlebars (and two farm threads) behind.
+    Session.gui = window.container
 
     local savedMode = Settings.read("mode")
     local savedEnabled = Settings.read("farmEnabled")
